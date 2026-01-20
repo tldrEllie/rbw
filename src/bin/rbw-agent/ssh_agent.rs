@@ -1,4 +1,5 @@
 use signature::{RandomizedSigner as _, SignatureEncoding as _, Signer as _};
+use ssh_agent_lib::ssh_key::{Fingerprint, HashAlg, PrivateKey, PublicKey};
 
 const SSH_AGENT_RSA_SHA2_256: u32 = 2;
 const SSH_AGENT_RSA_SHA2_512: u32 = 4;
@@ -125,6 +126,41 @@ impl ssh_agent_lib::agent::Session for SshAgent {
             other => Err(ssh_agent_lib::error::AgentError::Other(
                 format!("Unsupported key type: {other:?}").into(),
             )),
+        }
+    }
+
+    async fn add_identity(
+        &mut self,
+        identity: ssh_agent_lib::proto::AddIdentity,
+    ) -> Result<(), ssh_agent_lib::error::AgentError> {
+        if let ssh_agent_lib::proto::Credential::Key { privkey, comment } =
+            identity.credential
+        {
+            let privkey = PrivateKey::try_from(privkey)
+                .map_err(|e| ssh_agent_lib::error::AgentError::other(e))?;
+            let pubkey = PublicKey::from(&privkey);
+
+            let name = if !comment.is_empty() {
+                comment
+            } else {
+                "SSH Key ".to_string()
+                    + &Fingerprint::new(HashAlg::Sha256, pubkey.key_data())
+                        .to_string()
+            };
+
+            crate::actions::add_ssh_key(
+                self.state.clone(),
+                name,
+                pubkey.clone(),
+                privkey,
+                Fingerprint::new(HashAlg::Sha256, pubkey.key_data()),
+            )
+            .await
+            .map_err(anyhow::Error::into_boxed_dyn_error)?;
+
+            Ok(())
+        } else {
+            Err(ssh_agent_lib::error::AgentError::Failure)
         }
     }
 }

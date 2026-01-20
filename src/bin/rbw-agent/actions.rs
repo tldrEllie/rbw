@@ -688,12 +688,11 @@ pub async fn decrypt(
     Ok(())
 }
 
-pub async fn encrypt(
-    sock: &mut crate::sock::Sock,
+async fn encrypt_cipher(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     plaintext: &str,
     org_id: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let state = state.lock().await;
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
@@ -706,7 +705,18 @@ pub async fn encrypt(
     )
     .context("failed to encrypt plaintext secret")?;
 
-    respond_encrypt(sock, cipherstring.to_string()).await?;
+    return Ok(cipherstring.to_string());
+}
+
+pub async fn encrypt(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    plaintext: &str,
+    org_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let cipherstring = encrypt_cipher(state, plaintext, org_id).await?;
+
+    respond_encrypt(sock, cipherstring).await?;
 
     Ok(())
 }
@@ -949,4 +959,127 @@ pub async fn find_ssh_private_key(
     }
 
     Err(anyhow::anyhow!("No matching private key found"))
+}
+
+pub async fn add_ssh_key(
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    name: String,
+    add_public_key: ssh_agent_lib::ssh_key::PublicKey,
+    add_private_key: ssh_agent_lib::ssh_key::PrivateKey,
+    add_fingerprint: ssh_agent_lib::ssh_key::Fingerprint,
+) -> anyhow::Result<()> {
+    let environment = {
+        let state = state.lock().await;
+        state.set_timeout();
+        state.last_environment().clone()
+    };
+
+    if !state.lock().await.needs_unlock() {
+        let db = load_db().await?;
+
+        let db_add_public_key = add_public_key.to_openssh()?;
+        let db_add_private_key = add_private_key
+            .to_openssh(ssh_agent_lib::ssh_key::LineEnding::default())?
+            .to_string();
+        let db_add_fingerprint = add_fingerprint.to_string();
+
+        for entry in db.entries {
+            if let rbw::db::EntryData::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+                ..
+            } = &entry.data
+            {
+                let Some(enc_private_key) = private_key else {
+                    continue;
+                };
+                let Some(enc_public_key) = public_key else {
+                    continue;
+                };
+                let Some(enc_fingerprint) = fingerprint else {
+                    continue;
+                };
+
+                let pt_private_key = decrypt_cipher(
+                    state.clone(),
+                    &environment,
+                    enc_private_key,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+                .await?;
+
+                let pt_public_key = decrypt_cipher(
+                    state.clone(),
+                    &environment,
+                    enc_public_key,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+                .await?;
+
+                let pt_fingerprint = decrypt_cipher(
+                    state.clone(),
+                    &environment,
+                    enc_fingerprint,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+                .await?;
+
+                if db_add_public_key.eq(&pt_public_key)
+                    && db_add_private_key.eq(&pt_private_key)
+                    && db_add_fingerprint.eq(&pt_fingerprint)
+                {
+                    // Exact same key already here, nothing needed
+                    return Ok(());
+                }
+            }
+        }
+
+        // Grab the db again, but mutably
+        let mut db = load_db().await?;
+        // Our SSH Key isn't already in the database, so we should add it.
+        // unwrap is safe here because the call to unlock above is guaranteed to
+        // populate these or error
+        let access_token = db.access_token.as_ref().unwrap().clone();
+        let refresh_token = db.refresh_token.as_ref().unwrap();
+
+        let name = crate::actions::encrypt_cipher(state.clone(), &name, None)
+            .await?;
+
+        if let (Some(access_token), ()) = rbw::actions::add_async(
+            &access_token,
+            refresh_token,
+            &name,
+            &rbw::db::EntryData::SshKey {
+                private_key: Some(
+                    encrypt_cipher(state.clone(), &db_add_private_key, None)
+                        .await?,
+                ),
+                public_key: Some(
+                    encrypt_cipher(state.clone(), &db_add_public_key, None)
+                        .await?,
+                ),
+                fingerprint: Some(
+                    encrypt_cipher(state.clone(), &db_add_fingerprint, None)
+                        .await?,
+                ),
+            },
+            None,
+            None,
+        )
+        .await?
+        {
+            db.access_token = Some(access_token);
+            save_db(&db).await?;
+        }
+
+        crate::actions::sync(None, state.clone()).await?;
+
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("rbw is not unlocked!"))
+    }
 }

@@ -661,7 +661,7 @@ struct CipherSshKey {
     private_key: Option<String>,
     #[serde(rename = "PublicKey", alias = "publicKey")]
     public_key: Option<String>,
-    #[serde(rename = "Fingerprint", alias = "keyFingerprint")]
+    #[serde(rename = "KeyFingerprint", alias = "keyFingerprint")]
     fingerprint: Option<String>,
 }
 
@@ -760,6 +760,8 @@ struct CiphersPostReq {
     identity: Option<CipherIdentity>,
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
+    #[serde(rename = "sshKey")]
+    ssh_key: Option<CipherSshKey>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -778,6 +780,8 @@ struct CiphersPutReq {
     fields: Vec<CipherField>,
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
+    #[serde(rename = "sshKey")]
+    ssh_key: Option<CipherSshKey>,
     #[serde(rename = "passwordHistory")]
     password_history: Vec<CiphersPutReqHistory>,
 }
@@ -1211,6 +1215,7 @@ impl Client {
             card: None,
             identity: None,
             secure_note: None,
+            ssh_key: None,
         };
         match data {
             crate::db::EntryData::Login {
@@ -1297,7 +1302,17 @@ impl Client {
             crate::db::EntryData::SecureNote => {
                 req.secure_note = Some(CipherSecureNote {});
             }
-            crate::db::EntryData::SshKey { .. } => unreachable!(),
+            crate::db::EntryData::SshKey {
+                public_key,
+                private_key,
+                fingerprint,
+            } => {
+                req.ssh_key = Some(CipherSshKey {
+                    private_key: private_key.clone(),
+                    public_key: public_key.clone(),
+                    fingerprint: fingerprint.clone(),
+                });
+            }
         }
         let client = reqwest::blocking::Client::new();
         let res = client
@@ -1305,6 +1320,142 @@ impl Client {
             .header("Authorization", format!("Bearer {access_token}"))
             .json(&req)
             .send()
+            .map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            reqwest::StatusCode::OK => Ok(()),
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            _ => Err(Error::RequestFailed {
+                status: res.status().as_u16(),
+            }),
+        }
+    }
+
+    pub async fn add_async(
+        &self,
+        access_token: &str,
+        name: &str,
+        data: &crate::db::EntryData,
+        notes: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> Result<()> {
+        let mut req = CiphersPostReq {
+            ty: 1,
+            folder_id: folder_id.map(std::string::ToString::to_string),
+            name: name.to_string(),
+            notes: notes.map(std::string::ToString::to_string),
+            login: None,
+            card: None,
+            identity: None,
+            secure_note: None,
+            ssh_key: None,
+        };
+        match data {
+            crate::db::EntryData::Login {
+                username,
+                password,
+                totp,
+                uris,
+            } => {
+                let uris = if uris.is_empty() {
+                    None
+                } else {
+                    Some(
+                        uris.iter()
+                            .map(|s| CipherLoginUri {
+                                uri: Some(s.uri.clone()),
+                                match_type: s.match_type,
+                            })
+                            .collect(),
+                    )
+                };
+                req.login = Some(CipherLogin {
+                    username: username.clone(),
+                    password: password.clone(),
+                    totp: totp.clone(),
+                    uris,
+                });
+            }
+            crate::db::EntryData::Card {
+                cardholder_name,
+                number,
+                brand,
+                exp_month,
+                exp_year,
+                code,
+            } => {
+                req.card = Some(CipherCard {
+                    cardholder_name: cardholder_name.clone(),
+                    number: number.clone(),
+                    brand: brand.clone(),
+                    exp_month: exp_month.clone(),
+                    exp_year: exp_year.clone(),
+                    code: code.clone(),
+                });
+            }
+            crate::db::EntryData::Identity {
+                title,
+                first_name,
+                middle_name,
+                last_name,
+                address1,
+                address2,
+                address3,
+                city,
+                state,
+                postal_code,
+                country,
+                phone,
+                email,
+                ssn,
+                license_number,
+                passport_number,
+                username,
+            } => {
+                req.identity = Some(CipherIdentity {
+                    title: title.clone(),
+                    first_name: first_name.clone(),
+                    middle_name: middle_name.clone(),
+                    last_name: last_name.clone(),
+                    address1: address1.clone(),
+                    address2: address2.clone(),
+                    address3: address3.clone(),
+                    city: city.clone(),
+                    state: state.clone(),
+                    postal_code: postal_code.clone(),
+                    country: country.clone(),
+                    phone: phone.clone(),
+                    email: email.clone(),
+                    ssn: ssn.clone(),
+                    license_number: license_number.clone(),
+                    passport_number: passport_number.clone(),
+                    username: username.clone(),
+                });
+            }
+            crate::db::EntryData::SecureNote => {
+                req.secure_note = Some(CipherSecureNote {});
+            }
+            crate::db::EntryData::SshKey {
+                public_key,
+                private_key,
+                fingerprint,
+            } => {
+                req.ty = 5;
+                req.ssh_key = Some(CipherSshKey {
+                    private_key: private_key.clone(),
+                    public_key: public_key.clone(),
+                    fingerprint: fingerprint.clone(),
+                });
+            }
+        }
+        let client = reqwest::Client::new();
+        let res = client
+            .post(self.api_url("/ciphers"))
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&req)
+            .send()
+            .await
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
             reqwest::StatusCode::OK => Ok(()),
@@ -1335,7 +1486,7 @@ impl Client {
                 crate::db::EntryData::SecureNote => 2,
                 crate::db::EntryData::Card { .. } => 3,
                 crate::db::EntryData::Identity { .. } => 4,
-                crate::db::EntryData::SshKey { .. } => unreachable!(),
+                crate::db::EntryData::SshKey { .. } => 5,
             },
             folder_id: folder_uuid.map(std::string::ToString::to_string),
             organization_id: org_id.map(std::string::ToString::to_string),
@@ -1345,6 +1496,7 @@ impl Client {
             card: None,
             identity: None,
             secure_note: None,
+            ssh_key: None,
             fields: fields
                 .iter()
                 .map(|field| CipherField {
@@ -1447,7 +1599,17 @@ impl Client {
             crate::db::EntryData::SecureNote => {
                 req.secure_note = Some(CipherSecureNote {});
             }
-            crate::db::EntryData::SshKey { .. } => unreachable!(),
+            crate::db::EntryData::SshKey {
+                private_key,
+                public_key,
+                fingerprint,
+            } => {
+                req.ssh_key = Some(CipherSshKey {
+                    private_key: private_key.clone(),
+                    public_key: public_key.clone(),
+                    fingerprint: fingerprint.clone(),
+                })
+            }
         }
         let client = reqwest::blocking::Client::new();
         let res = client

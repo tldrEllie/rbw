@@ -181,6 +181,29 @@ pub fn add(
     })
 }
 
+pub async fn add_async(
+    access_token: &str,
+    refresh_token: &str,
+    name: &str,
+    data: &crate::db::EntryData,
+    notes: Option<&str>,
+    folder_id: Option<&str>,
+) -> Result<(Option<String>, ())> {
+    with_exchange_refresh_token_async(
+        access_token,
+        refresh_token,
+        |access_token| {
+            let access_token = access_token.to_string();
+            let name = name.to_string();
+            let data = data.clone();
+            Box::pin(async move {
+                add_once_async(&access_token, &name, &data, None, None).await
+            })
+        },
+    )
+    .await
+}
+
 fn add_once(
     access_token: &str,
     name: &str,
@@ -190,6 +213,20 @@ fn add_once(
 ) -> Result<()> {
     let (client, _) = api_client()?;
     client.add(access_token, name, data, notes, folder_id)?;
+    Ok(())
+}
+
+async fn add_once_async(
+    access_token: &str,
+    name: &str,
+    data: &crate::db::EntryData,
+    notes: Option<&str>,
+    folder_id: Option<&str>,
+) -> Result<()> {
+    let (client, _) = api_client_async().await?;
+    client
+        .add_async(access_token, name, data, notes, folder_id)
+        .await?;
     Ok(())
 }
 
