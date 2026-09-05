@@ -1,6 +1,9 @@
 use anyhow::Context as _;
 use sha2::Digest as _;
 
+static UNLOCK_MUTEX: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 pub async fn register(
     sock: &mut crate::sock::Sock,
     environment: &rbw::protocol::Environment,
@@ -28,8 +31,7 @@ pub async fn register(
             } else {
                 None
             };
-            let client_id = rbw::pinentry::getpin(
-                &config_pinentry().await?,
+            let client_id = get_password(
                 "API key client__id",
                 &format!("Log in to {host}"),
                 err.as_deref(),
@@ -38,8 +40,7 @@ pub async fn register(
             )
             .await
             .context("failed to read client_id from pinentry")?;
-            let client_secret = rbw::pinentry::getpin(
-                &config_pinentry().await?,
+            let client_secret = get_password(
                 "API key client__secret",
                 &format!("Log in to {host}"),
                 err.as_deref(),
@@ -103,8 +104,7 @@ pub async fn login(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
+            let password = get_password(
                 "Master Password",
                 &format!("Log in to {host}"),
                 err.as_deref(),
@@ -247,8 +247,7 @@ async fn two_factor(
         } else {
             None
         };
-        let code = rbw::pinentry::getpin(
-            &config_pinentry().await?,
+        let code = get_password(
             provider.header(),
             provider.message(),
             err.as_deref(),
@@ -375,83 +374,94 @@ async fn unlock_state(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
 ) -> anyhow::Result<()> {
-    if state.lock().await.needs_unlock() {
-        let db = load_db().await?;
+    {
+        let s = state.lock().await;
+        if !s.needs_unlock() {
+            return Ok(());
+        }
+    }
 
-        let Some(kdf) = db.kdf else {
-            return Err(anyhow::anyhow!("failed to find kdf type in db"));
+    let _unlock_guard = UNLOCK_MUTEX.lock().await;
+
+    {
+        let s = state.lock().await;
+        if !s.needs_unlock() {
+            return Ok(());
+        }
+    }
+
+    let db = load_db().await?;
+
+    let Some(kdf) = db.kdf else {
+        return Err(anyhow::anyhow!("failed to find kdf type in db"));
+    };
+
+    let Some(iterations) = db.iterations else {
+        return Err(anyhow::anyhow!(
+            "failed to find number of iterations in db"
+        ));
+    };
+
+    let memory = db.memory;
+    let parallelism = db.parallelism;
+
+    let Some(protected_key) = db.protected_key else {
+        return Err(anyhow::anyhow!("failed to find protected key in db"));
+    };
+    let Some(protected_private_key) = db.protected_private_key else {
+        return Err(anyhow::anyhow!(
+            "failed to find protected private key in db"
+        ));
+    };
+
+    let email = config_email().await?;
+
+    let mut err_msg = None;
+    for i in 1_u8..=3 {
+        let err = if i > 1 {
+            // this unwrap is safe because we only ever continue the loop
+            // if we have set err_msg
+            Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
+        } else {
+            None
         };
-
-        let Some(iterations) = db.iterations else {
-            return Err(anyhow::anyhow!(
-                "failed to find number of iterations in db"
-            ));
-        };
-
-        let memory = db.memory;
-        let parallelism = db.parallelism;
-
-        let Some(protected_key) = db.protected_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected key in db"
-            ));
-        };
-        let Some(protected_private_key) = db.protected_private_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected private key in db"
-            ));
-        };
-
-        let email = config_email().await?;
-
-        let mut err_msg = None;
-        for i in 1_u8..=3 {
-            let err = if i > 1 {
-                // this unwrap is safe because we only ever continue the loop
-                // if we have set err_msg
-                Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
-            } else {
-                None
-            };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "Master Password",
-                &format!(
-                    "Unlock the local database for '{}'",
-                    rbw::dirs::profile()
-                ),
-                err.as_deref(),
-                environment,
-                true,
-            )
-            .await
-            .context("failed to read password from pinentry")?;
-            match rbw::actions::unlock(
-                &email,
-                &password,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
-                &protected_key,
-                &protected_private_key,
-                &db.protected_org_keys,
-            ) {
-                Ok((keys, org_keys)) => {
-                    unlock_success(state, keys, org_keys).await?;
-                    break;
-                }
-                Err(rbw::error::Error::IncorrectPassword { message }) => {
-                    if i == 3 {
-                        return Err(rbw::error::Error::IncorrectPassword {
-                            message,
-                        })
-                        .context("failed to unlock database");
-                    }
-                    err_msg = Some(message);
-                }
-                Err(e) => return Err(e).context("failed to unlock database"),
+        let password = get_password(
+            "Master Password",
+            &format!(
+                "Unlock the local database for '{}'",
+                rbw::dirs::profile()
+            ),
+            err.as_deref(),
+            environment,
+            true,
+        )
+        .await
+        .context("failed to read password from pinentry")?;
+        match rbw::actions::unlock(
+            &email,
+            &password,
+            kdf,
+            iterations,
+            memory,
+            parallelism,
+            &protected_key,
+            &protected_private_key,
+            &db.protected_org_keys,
+        ) {
+            Ok((keys, org_keys)) => {
+                unlock_success(state, keys, org_keys).await?;
+                break;
             }
+            Err(rbw::error::Error::IncorrectPassword { message }) => {
+                if i == 3 {
+                    return Err(rbw::error::Error::IncorrectPassword {
+                        message,
+                    })
+                    .context("failed to unlock database");
+                }
+                err_msg = Some(message);
+            }
+            Err(e) => return Err(e).context("failed to unlock database"),
         }
     }
 
@@ -622,8 +632,7 @@ async fn decrypt_cipher(
             } else {
                 None
             };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
+            let password = get_password(
                 "Master Password",
                 "Accessing this entry requires the master password",
                 err.as_deref(),
@@ -823,9 +832,33 @@ async fn config_base_url() -> anyhow::Result<String> {
     Ok(config.base_url())
 }
 
-async fn config_pinentry() -> anyhow::Result<String> {
-    let config = rbw::config::Config::load_async().await?;
-    Ok(config.pinentry)
+async fn get_password(
+    prompt: &str,
+    desc: &str,
+    err: Option<&str>,
+    environment: &rbw::protocol::Environment,
+    grab: bool,
+) -> anyhow::Result<rbw::locked::Password> {
+    let config = rbw::config::Config::load_async()
+        .await
+        .context("failed to load config")?;
+    match config.askpass.as_deref() {
+        Some(askpass) => {
+            Ok(
+                rbw::askpass::getpin(askpass, prompt, desc, err, environment)
+                    .await?,
+            )
+        }
+        None => Ok(rbw::pinentry::getpin(
+            &config.pinentry,
+            prompt,
+            desc,
+            err,
+            environment,
+            grab,
+        )
+        .await?),
+    }
 }
 
 pub async fn subscribe_to_notifications(

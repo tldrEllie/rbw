@@ -96,6 +96,12 @@ configuration options:
 * `pinentry`: The
   [pinentry](https://www.gnupg.org/related_software/pinentry/index.html)
   executable to use. Defaults to `pinentry`.
+* `askpass`: An alternative prompter program (SSH_ASKPASS-style) that
+  receives the prompt text as its first argument and writes the password to
+  stdout. The value must be a path to a single executable; use a wrapper
+  script for programs that need arguments. If set, it is used instead of
+  `pinentry` for all password prompts. An empty stdout or non-zero exit code
+  is treated as cancellation. Defaults to unset (falls back to `pinentry`).
 
 ### Profiles
 

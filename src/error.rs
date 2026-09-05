@@ -169,6 +169,21 @@ pub enum Error {
     #[error("error waiting for pinentry to exit")]
     PinentryWait { source: tokio::io::Error },
 
+    #[error("askpass cancelled")]
+    AskpassCancelled,
+
+    #[error("askpass error: {error}")]
+    AskpassErrorMessage { error: String },
+
+    #[error("error reading askpass output")]
+    AskpassReadOutput { source: tokio::io::Error },
+
+    #[error("error waiting for askpass to exit")]
+    AskpassWait { source: tokio::io::Error },
+
+    #[error("error spawning askpass")]
+    AskpassSpawn { source: tokio::io::Error },
+
     #[error("This device has not yet been registered with the Bitwarden server. Run `rbw register` first, and then try again.")]
     RegistrationRequired,
 
