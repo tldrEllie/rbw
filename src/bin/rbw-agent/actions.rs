@@ -1001,32 +1001,45 @@ pub async fn add_ssh_key(
                     continue;
                 };
 
-                let pt_private_key = decrypt_cipher(
-                    state.clone(),
-                    &environment,
-                    enc_private_key,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )
-                .await?;
-
-                let pt_public_key = decrypt_cipher(
-                    state.clone(),
-                    &environment,
-                    enc_public_key,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )
-                .await?;
-
-                let pt_fingerprint = decrypt_cipher(
-                    state.clone(),
-                    &environment,
-                    enc_fingerprint,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )
-                .await?;
+                // Skip entries that fail to decrypt rather than aborting the
+                // whole add
+                let (pt_private_key, pt_public_key, pt_fingerprint) = match (
+                    decrypt_cipher(
+                        state.clone(),
+                        &environment,
+                        enc_private_key,
+                        entry.key.as_deref(),
+                        entry.org_id.as_deref(),
+                    )
+                    .await,
+                    decrypt_cipher(
+                        state.clone(),
+                        &environment,
+                        enc_public_key,
+                        entry.key.as_deref(),
+                        entry.org_id.as_deref(),
+                    )
+                    .await,
+                    decrypt_cipher(
+                        state.clone(),
+                        &environment,
+                        enc_fingerprint,
+                        entry.key.as_deref(),
+                        entry.org_id.as_deref(),
+                    )
+                    .await,
+                ) {
+                    (Ok(private), Ok(public), Ok(fingerprint)) => {
+                        (private, public, fingerprint)
+                    }
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        eprintln!(
+                            "failed to decrypt ssh key entry {}, skipping: {e}",
+                            entry.id
+                        );
+                        continue;
+                    }
+                };
 
                 if db_add_public_key.eq(&pt_public_key)
                     && db_add_private_key.eq(&pt_private_key)
